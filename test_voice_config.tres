@@ -1,0 +1,9 @@
+[gd_resource type="Resource" script_class="VoiceConfig" format=3 uid="uid://dewhmpdr5cng4"]
+
+[ext_resource type="Script" uid="uid://6siea8pa33sg" path="res://scripts/resources/voice_config.gd" id="1_gdhca"]
+
+[resource]
+script = ExtResource("1_gdhca")
+scale = PackedInt32Array(0, 2, 4, 7, 9)
+staccato = 0.03
+metadata/_custom_type_script = "uid://6siea8pa33sg"

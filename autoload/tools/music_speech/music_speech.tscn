@@ -1,0 +1,6 @@
+[gd_scene format=3 uid="uid://0pvdpjrxk8wi"]
+
+[ext_resource type="Script" uid="uid://q25yxbpr0kck" path="res://autoload/tools/music_speech/music_speech.gd" id="1_3rojj"]
+
+[node name="MusicSpeech" type="Node" unique_id=402304497]
+script = ExtResource("1_3rojj")
