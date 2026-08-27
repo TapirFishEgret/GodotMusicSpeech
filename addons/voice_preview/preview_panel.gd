@@ -32,7 +32,7 @@ func _on_preview_pressed() -> void:
 	if cfg == null:
 		push_warning("[VoicePreview] 未绑定 VoiceConfig，无法试听。")
 		return
-	var text := cfg._preview_text.strip_edges()
+	var text := cfg.preview_text.strip_edges()
 	if text.is_empty():
 		push_warning("[VoicePreview] _preview_text 为空，无内容可试听。")
 		return

@@ -2,19 +2,23 @@
 ## ============================================================================
 ## music_speech.gd —— 旋律语音渲染器 / 播放器（Autoload 名：MusicSpeech）
 ##
-## 定位：Renderer + 播放。输入 VoiceProfile（口音资源）+ 一段文本，输出一段
-## 有限长度的旋律 AudioStreamWAV，并（可）经 AudioManager 播放。
-## 与 SoundSynth 的分工：SoundSynth 是实时短音效合成器（推帧）；本类是整句
-## 渲染器（一次算完再播），支持整句缓存。
+## 定位：Renderer + 播放。输入 VoiceConfig（口音资源）+ 一段文本，输出一段
+## 有限长度的旋律 AudioStreamWAV，并直接播放（临时 AudioStreamPlayer 兜底）。
+## 本类是"整句渲染器"（一次算完再播），不是实时短音效合成器，因此可做整句缓存。
 ##
 ## 公开接口：
 ##   render(config, text) -> AudioStreamWAV   纯渲染（带缓存）
-##   speak(config, text, options) -> AudioStreamWAV   render 语法糖 + 播放
+##   speak(config, text) -> AudioStreamWAV     render 语法糖 + 播放
 ##   clear_cache()
-##   static _render_core(config, text)        无状态核心（烘焙/测试可直用）
+##   static _render_core(config, text)         无状态核心（烘焙/测试可直用）
+##
+## 多语言文本解析（表音文字支持）：
+##   汉字 / 假名 / 谚文 → 一字符一乐音单位；
+##   拉丁字母（拉丁 / 希腊 / 西里尔字母）→ 按词聚合，词内按「元音簇」拆音节；
+##   句点后跟字母 / 数字视为缩写 / 小数（e.g. / 3.14）不切句。详见 _split_sentences。
 ##
 ## 防刺耳五规则（算法层承诺，不靠口音参数堆砌）：
-##   1 音阶量化  所有音高 snap 到 VoiceProfile.scale（默认五声）
+##   1 音阶量化  所有音高 snap 到 VoiceConfig.scale（默认五声）
 ##   2 步进限制  相邻音节音高差 ≤ 3 半音（语音是滑的不是跳的）
 ##   3 音域钳制  整句压在 base_midi ± 音区内
 ##   4 句尾形状  陈述/省略句尾落主音，疑问句尾上挑，感叹句尾高收
@@ -66,7 +70,7 @@ func render(config: VoiceConfig, text: String) -> AudioStreamWAV:
 
 
 ## 渲染并播放（语法糖），仍返回生成的 wav。
-## options 透传给 AudioManager（AudioOptions）；无 AudioManager 时临时播放器兜底。
+## 播放使用临时 AudioStreamPlayer，播完自动释放，无外部音频总线依赖。
 func speak(config: VoiceConfig, text: String) -> AudioStreamWAV:
 	var wav := render(config, text)
 	if wav == null:
@@ -137,7 +141,7 @@ static func _notes_from_text(config: VoiceConfig, text: String) -> Array:
 	
 	var notes: Array = []
 	var cursor := 0.05
-	var sentences := _split_sentences(text)
+	var sentences := _split_sentences(text, int(config.text_mode))
 	
 	for s in sentences:
 		var s_type: String = s["type"]
@@ -255,31 +259,183 @@ static func _clean_text(text: String) -> String:
 
 
 ## 文本切句 -> [{type, syllables, pause}]
-## 换行视为小句尾（呼吸停顿）；空格 / Tab 跳过，不产生音节，不切句。
-static func _split_sentences(text: String) -> Array:
+## 换行视为小句尾（呼吸停顿）；空格 / Tab 跳过，不切句。
+##
+## 分词规则（多语言，mode 见 VoiceConfig.TextMode）：
+##   汉字 / 假名 / 谚文   → 一个字符 = 一个乐音单位；
+##   拉丁字母（拉丁 / 希腊 / 西里尔）→ 按"词"聚合，词内按元音簇拆音节（表音文字）；
+##   撇号（' / ’）并入单词内部；连字符 / 下划线切词但不切句；
+##   句点 "." 后跟字母/数字/句点 → 缩写（e.g.）/ 小数（3.14）/ 省略号（...），跳过不切句；
+##   数字与其他符号 → 跳过，不产生音节。
+static func _split_sentences(text: String, mode: int = VoiceConfig.TextMode.AUTO) -> Array:
 	var sents: Array = []
 	var sylls: Array = []
+	var word := ""               # 拉丁词缓冲
 	var i := 0
-	while i < text.length():
+	var n := text.length()
+	while i < n:
 		var ch := String(text[i])
 		if ch == " " or ch == "\t":
+			_flush_word(sylls, word, mode)
+			word = ""
 			i += 1
-			continue
-		if END_TYPES.has(ch):
-			var st: Array = END_TYPES[ch]
-			if not sylls.is_empty():
-				sents.append({ "type": st[0], "syllables": sylls, "pause": float(st[1]) })
-				sylls = []
-		elif ch in PAUSE_CHARS:
+		elif ch == "\n":
+			# 换行 = 小句尾呼吸，切句但不带句型
+			_flush_word(sylls, word, mode)
+			word = ""
 			if not sylls.is_empty():
 				sents.append({ "type": "stm", "syllables": sylls, "pause": 0.25 })
 				sylls = []
-		else:
+			i += 1
+		elif _is_cjk(ch):
+			_flush_word(sylls, word, mode)
+			word = ""
 			sylls.append(ch)
-		i += 1
+			i += 1
+		elif _is_latin_letter(ch):
+			word += ch
+			i += 1
+		elif ch == "'" or ch == "’":
+			# 撇号属于单词内部（don't / l'appartement）
+			if not word.is_empty():
+				word += ch
+			i += 1
+		elif ch in ["-", "‐", "‑", "–", "—", "_"]:
+			# 连字符 / 下划线：在词内切词，不切句
+			_flush_word(sylls, word, mode)
+			word = ""
+			i += 1
+		elif ch == ".":
+			# 句点：后跟字母 / 数字 / 句点 → 缩写、小数、"..."，跳过；
+			# 其余（后跟空格 / 换行 / 结尾 / 汉字等）→ 句末陈述
+			var nx := text[i + 1] if i + 1 < n else ""
+			if nx == "" or _is_latin_letter(nx) or _is_digit(nx) or nx == ".":
+				i += 1
+			else:
+				_flush_word(sylls, word, mode)
+				word = ""
+				if not sylls.is_empty():
+					sents.append({ "type": "stm", "syllables": sylls, "pause": 0.5 })
+					sylls = []
+				i += 1
+		elif END_TYPES.has(ch):
+			var st: Array = END_TYPES[ch]
+			_flush_word(sylls, word, mode)
+			word = ""
+			if not sylls.is_empty():
+				sents.append({ "type": st[0], "syllables": sylls, "pause": float(st[1]) })
+				sylls = []
+			i += 1
+		elif PAUSE_CHARS.has(ch):
+			_flush_word(sylls, word, mode)
+			word = ""
+			if not sylls.is_empty():
+				sents.append({ "type": "stm", "syllables": sylls, "pause": 0.25 })
+				sylls = []
+			i += 1
+		else:
+			# 数字、其他符号：跳过，不产生音节
+			i += 1
+	_flush_word(sylls, word, mode)
 	if not sylls.is_empty():
 		sents.append({ "type": "stm", "syllables": sylls, "pause": 0.5 })
 	return sents
+
+
+## 「把累积的拉丁词按当前模式并入音节列表」
+## CJK 模式：每个字母一个单位（兼容旧行为）；否则按元音簇拆成 n 个音节。
+static func _flush_word(sylls: Array, word: String, mode: int) -> void:
+	if word.is_empty():
+		return
+	if mode == VoiceConfig.TextMode.CJK:
+		for i in word.length():
+			sylls.append(String(word[i]))
+	else:
+		var count := _latin_syllable_count(word)
+		for _k in count:
+			sylls.append("·")
+
+
+## 拉丁词 -> 音节数：数"元音簇"，规则见各辅助函数。
+## 例：hello→2，voice→1，computer→3，beautiful→3，name→1。
+static func _latin_syllable_count(word: String) -> int:
+	var p_len := word.length()
+	if p_len == 0:
+		return 1
+	var count := 0
+	var in_vowel := false
+	for i in p_len:
+		var v := _is_vowel(word, i)
+		if v and not in_vowel:
+			count += 1
+		in_vowel = v
+	# 静默 e：词尾的单个 e 且前接辅音通常不发音（voice / name / like）
+	var last := word[p_len - 1]
+	if last == "e" or last == "E":
+		if p_len < 2 or not _is_basic_vowel(word[p_len - 2]):
+			count = maxi(count - 1, 0)
+	return clampi(maxi(count, 1), 1, 6)
+
+
+## 拉丁串中位置 i 的字符是否是元音（y 按上下文判断）
+static func _is_vowel(w: String, i: int) -> bool:
+	var ch := w[i]
+	if _is_basic_vowel(ch):
+		return true
+	if ch.to_lower() != "y":
+		return false
+	# y：后接元音 → 辅音（yellow / year）；其余情况（词尾、前后辅音）→ 元音（my / happy / say）
+	if i + 1 < w.length():
+		if _is_basic_vowel(w[i + 1]):
+			return false
+	return true
+
+
+## 基本元音：a/e/i/o/u + 常见带音符元音（é è ê ï ö ü ã å æ ø 等小写形态）
+static func _is_basic_vowel(ch: String) -> bool:
+	var c := ch.to_lower()
+	if c in ["a", "e", "i", "o", "u"]:
+		return true
+	if c.is_empty():
+		return false
+	var cp := c.unicode_at(0)
+	return cp in [
+		0xE0, 0xE1, 0xE2, 0xE3, 0xE4, 0xE5, 0xE6, 0xE8, 0xE9, 0xEA, 0xEB,
+		0xEC, 0xED, 0xEE, 0xEF, 0xF2, 0xF3, 0xF4, 0xF5, 0xF6, 0xF8, 0xF9,
+		0xFA, 0xFB, 0xFC, 0xFD, 0xFF,
+		0x101, 0x103, 0x105, 0x113, 0x116, 0x11B, 0x12B, 0x12F, 0x139, 0x14D, 0x16B,
+	]
+
+
+## 汉字 / 日文假名 / 谚文（一字符一音的表意 / 音节文字）
+static func _is_cjk(ch: String) -> bool:
+	var cp := ch.unicode_at(0)
+	if cp >= 0x3040 and cp <= 0x30FF: return true    # 假名
+	if cp >= 0x31F0 and cp <= 0x31FF: return true    # 片假名扩充
+	if cp >= 0x3400 and cp <= 0x4DBF: return true    # CJK 扩展 A
+	if cp >= 0x4E00 and cp <= 0x9FFF: return true    # CJK 统一表意
+	if cp >= 0xAC00 and cp <= 0xD7A3: return true    # 谚文音节
+	if cp >= 0xF900 and cp <= 0xFAFF: return true    # CJK 兼容表意
+	return cp >= 0x20000 and cp <= 0x2FA1F           # CJK 扩展 B+
+
+
+## 拉丁字母（含带音符拉丁、希腊、西里尔）
+static func _is_latin_letter(ch: String) -> bool:
+	if ch == "×" or ch == "÷":
+		return false         # 排除乘除号（同在拉丁-1 区间）
+	var cp := ch.unicode_at(0)
+	if cp >= 0x41 and cp <= 0x5A: return true    # A–Z
+	if cp >= 0x61 and cp <= 0x7A: return true    # a–z
+	if cp >= 0xC0 and cp <= 0x24F: return true   # 拉丁-1 补充 + 拉丁扩展 A/B
+	if cp >= 0x370 and cp <= 0x3FF: return true  # 希腊字母
+	if cp >= 0x400 and cp <= 0x4FF: return true  # 西里尔字母
+	return false
+
+
+## 阿拉伯数字（含全角数字）——仅用于句点缩写判定，本身不产生音符
+static func _is_digit(ch: String) -> bool:
+	var cp := ch.unicode_at(0)
+	return (cp >= 0x30 and cp <= 0x39) or (cp >= 0xFF10 and cp <= 0xFF19)
 
 
 ## 半音 -> 音阶内最近音
@@ -318,6 +474,14 @@ static func _synth(config: VoiceConfig, notes: Array, tlen: float) -> PackedByte
 		VoiceConfig.Instrument.WOODWIND: lp_coef = 0.35
 		VoiceConfig.Instrument.BRASS: lp_coef = 0.5
 		VoiceConfig.Instrument.PULSE: lp_coef = 0.7
+		VoiceConfig.Instrument.PULSE25: lp_coef = 0.75
+		VoiceConfig.Instrument.SAW: lp_coef = 0.55
+		VoiceConfig.Instrument.ORGAN: lp_coef = 0.85
+		VoiceConfig.Instrument.FLUTE: lp_coef = 1.0
+		VoiceConfig.Instrument.STRINGS: lp_coef = 0.45
+		VoiceConfig.Instrument.OBOE: lp_coef = 0.6
+		VoiceConfig.Instrument.BELL: lp_coef = 0.9
+		VoiceConfig.Instrument.BASS_SAW: lp_coef = 0.3
 		_: lp_coef = 1.0
 	
 	var phase := 0.0
@@ -404,6 +568,26 @@ static func _tone(instrument: VoiceConfig.Instrument, phase: float) -> float:
 			return saw * 0.7 + sin(TAU * phase) * 0.3
 		VoiceConfig.Instrument.PULSE:
 			return -1.0 if sin(TAU * phase) >= 0.0 else 1.0
+		VoiceConfig.Instrument.PULSE25:
+			return 1.0 if fmod(phase, 1.0) < 0.25 else -1.0
+		VoiceConfig.Instrument.SAW:
+			return 2.0 * fmod(phase, 1.0) - 1.0
+		VoiceConfig.Instrument.ORGAN:
+			var saw := 2.0 * fmod(phase, 1.0) - 1.0
+			return sin(TAU * phase) * 0.5 + sin(TAU * phase * 2.0) * 0.35 + saw * 0.15
+		VoiceConfig.Instrument.FLUTE:
+			return sin(TAU * phase) * 0.85 + sin(TAU * phase * 2.0) * 0.05 + sin(TAU * phase * 3.0) * 0.1
+		VoiceConfig.Instrument.STRINGS:
+			var saw := 2.0 * fmod(phase, 1.0) - 1.0
+			return saw * 0.55 + sin(TAU * phase) * 0.45
+		VoiceConfig.Instrument.OBOE:
+			var saw := 2.0 * fmod(phase, 1.0) - 1.0
+			return saw * 0.55 + sin(TAU * phase) * 0.4 + sin(TAU * phase * 2.0) * 0.3
+		VoiceConfig.Instrument.BELL:
+			return sin(TAU * phase) * 0.6 + sin(TAU * phase * 3.0) * 0.3 + sin(TAU * phase * 5.0) * 0.15
+		VoiceConfig.Instrument.BASS_SAW:
+			var saw := 2.0 * fmod(phase, 1.0) - 1.0
+			return saw * 0.85 + sin(TAU * phase) * 0.15
 		_:
 			return sin(TAU * phase)
 

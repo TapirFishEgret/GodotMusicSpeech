@@ -19,6 +19,24 @@ enum Instrument {
 	WOODWIND, # 柔木管感（锯齿 + 正弦混合，深低通）
 	BRASS, # 明亮铜管（锯齿为主，中低通；低音区沉重）
 	PULSE, # 方形脉冲（八位机 / 轻快小角色）
+	PULSE25, # 25% 占空比方波：更亮、更"芯片颗粒"
+	SAW, # 纯锯齿：合成器主打音色，明亮穿透
+	ORGAN, # 正弦 + 八度叠加 + 少量锯齿：教堂管风琴
+	FLUTE, # 近乎纯净的正弦 + 少量泛音：通透长笛
+	STRINGS, # 锯齿主导 + 正弦：弦乐群感
+	OBOE, # 锯齿 + 强二次谐波：簧片 / 双簧管
+	BELL, # 正弦 + 高次泛音：钟琴 / 铃声
+	BASS_SAW, # 重锯齿 + 深低通：低音铺垫
+}
+
+## 分词方式：
+## AUTO：自动——汉字/假名/谚文逐字一音；拉丁字母（含希腊/西里尔）按词拆音节；中英混合也正确。
+## CJK：强制逐字（任何字符一音，兼容旧行为）。
+## LATIN：强制按词（拉丁词按元音簇拆音节）。
+enum TextMode {
+	AUTO,
+	CJK,
+	LATIN,
 }
 
 
@@ -47,6 +65,10 @@ enum Instrument {
 @export var scale: PackedInt32Array = PackedInt32Array([0, 2, 4, 7, 9])
 
 
+@export_subgroup("文本解析组")
+@export var text_mode: TextMode = TextMode.AUTO
+
+
 @export_subgroup("表现装饰组")
 ## 颤音频率（0 关闭）
 @export var vibrato_hz := 5.2
@@ -70,4 +92,4 @@ enum Instrument {
 @export_group("编辑器预览")
 ## 试听文本
 @export_custom(PROPERTY_HINT_MULTILINE_TEXT, "", PROPERTY_USAGE_EDITOR)
-var _preview_text := "你好，世界。"
+var preview_text := "你好，世界。"
