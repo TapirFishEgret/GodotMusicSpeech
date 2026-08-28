@@ -12,20 +12,29 @@
 ##   clear_cache()
 ##   static _render_core(config, text)         无状态核心（烘焙/测试可直用）
 ##
+## 双渲染模式（VoiceConfig.render_mode）：
+##   SPEECH —— 逐音节"唱出文字"（原版行为；防刺耳五规则对本模式成立）：
+##       1 音阶量化  所有音高 snap 到 VoiceConfig.scale（默认五声）
+##       2 步进限制  相邻音节音高差 ≤ 3 半音（语音是滑的不是跳的）
+##       3 音域钳制  整句压在 base_midi ± 音区内
+##       4 句尾形状  陈述/省略句尾落主音，疑问句尾上挑，感叹句尾高收
+##       5 滑动发声  音符间 portamento + 小颤音，抹掉机械感
+##   MELODY —— V3 旋律引擎（放弃逐音节作曲）：
+##       唯一保留的是"语调"：句号/换行(等价) 落主音、叹号高收、问号上挑、
+##       省略号=淡出缓落（末音拉长）。换行句的呼吸更短（小换气层级）。
+##       整段旋律恒在 0.5 ~ melody_duration 秒内：分句少则片段宽舒，
+##       分句多则片段压缩——超长文本也只是一小段（饥荒式）。
+##       悦耳性由五声音阶动机模板（MELODY_TEMPLATES）保证；
+##       文本长度不决定旋律长度，只作为 Seed 的一部分（text.hash()），
+##       Seed 决定"选哪条模板 / 整段移调 / 节奏抖动"。同文本同 seed → 永远同旋律。
+##
 ## 多语言文本解析（表音文字支持）：
 ##   汉字 / 假名 / 谚文 → 一字符一乐音单位；
 ##   拉丁字母（拉丁 / 希腊 / 西里尔字母）→ 按词聚合，词内按「元音簇」拆音节；
 ##   句点后跟字母 / 数字视为缩写 / 小数（e.g. / 3.14）不切句。详见 _split_sentences。
 ##
-## 防刺耳五规则（算法层承诺，不靠口音参数堆砌）：
-##   1 音阶量化  所有音高 snap 到 VoiceConfig.scale（默认五声）
-##   2 步进限制  相邻音节音高差 ≤ 3 半音（语音是滑的不是跳的）
-##   3 音域钳制  整句压在 base_midi ± 音区内
-##   4 句尾形状  陈述/省略句尾落主音，疑问句尾上挑，感叹句尾高收
-##   5 滑动发声  音符间 portamento + 小颤音，抹掉机械感
-##
-## 一致性：旋律 = f(config.random_seed, text)。同口音同句 → 永远同旋律，
-## 这是缓存命中率的来源，也是「角色静态口音」的保证。
+## 一致性：旋律 = f(config.random_seed ^ text.hash(), ...)。
+## 同口音同句 → 永远同旋律，这是缓存命中率的来源，也是「角色静态口音」的保证。
 ## ============================================================================
 extends Node
 
@@ -49,6 +58,19 @@ const END_TYPES := {
 }
 ## 句中停顿（短呼吸）
 const PAUSE_CHARS := ["，", "、", ",", ";", "；", "：", ":"]
+## MELODY 动机模板（五声音阶"度数索引"，0 = 主音）。
+## 悦耳性由这些骨架保证——Seed 只决定"选哪条 / 移调 / 节奏抖"，不决定好不好听。
+## 全部起于 0（主音）并落回 0，末端 1~2 音会被"语调终止式"覆盖（见 _melody_from_sentences）。
+const MELODY_TEMPLATES := [
+	[0, 1, 2, 3, 2, 0],       # 上探回落（级进上行后收）
+	[0, 1, 3, 4, 3, 1, 0],    # 拱形（低起高弧回落）
+	[0, 2, 1, 3, 2, 1, 0],    # 波浪游（小起伏推进）
+	[3, 2, 1, 0],             # 下行收束（从高缓落）
+	[0, 3, 1, 3, 0],          # 四度跳进（明确跳两回）
+	[0, 1, 0, 2, 1, 0],       # 级进回流（窄幅逗留）
+	[0, 2, 3, 4, 2, 0],       # 高峰探顶（上探最高再落）
+	[0, 3, 4, 3, 0],          # 高音轻铃（铃铛式高亮）
+]
 
 
 ## ---- 状态管理（缓存） ----
@@ -84,12 +106,12 @@ func clear_cache() -> void:
 
 
 func _cache_key(config: VoiceConfig, text: String) -> String:
-	return "%d:%d" % [config.get_instance_id(), text.hash()]
+	return "%d:%d:%d" % [config.get_instance_id(), text.hash(), int(config.render_mode)]
 
 
 func _put_cache(key: String, wav: AudioStreamWAV) -> void:
 	if _cache.size() >= CACHE_LIMIT:
-		_cache.erase(_cache.keys()[0])    # FIFO 淘汰最旧
+		_cache.erase(_cache.keys()[0])
 	_cache[key] = wav
 
 
@@ -101,15 +123,17 @@ func _play_wav(wav: AudioStreamWAV) -> void:
 	player.play()
 
 
-## ============================================================================
-## 无状态渲染核心（static）
-## ============================================================================
-
+## 无状态渲染
 static func _render_core(config: VoiceConfig, text: String) -> AudioStreamWAV:
 	var clean := _clean_text(text)
 	if config == null or clean.strip_edges().is_empty():
 		return null
-	var notes := _notes_from_text(config, clean)
+	var notes: Array = []
+	if int(config.render_mode) == int(VoiceConfig.RenderMode.MELODY):
+		var sents := _split_sentences(clean, int(config.text_mode))
+		notes = _melody_from_sentences(config, clean, sents)
+	else:
+		notes = _notes_from_text(config, clean)
 	if notes.is_empty():
 		return null
 	var tlen := 0.0
@@ -127,6 +151,9 @@ static func _render_core(config: VoiceConfig, text: String) -> AudioStreamWAV:
 	return wav
 
 
+## ============================================================================
+## SPEECH 模式
+## ============================================================================
 ## 文本 -> 乐谱 notes: [{mido, onset, dur, empha}, ...]
 static func _notes_from_text(config: VoiceConfig, text: String) -> Array:
 	var rng := RandomNumberGenerator.new()
@@ -215,6 +242,133 @@ static func _notes_from_text(config: VoiceConfig, text: String) -> Array:
 	return notes
 
 
+## ============================================================================
+## 旋律模式乐谱生成：文本 -> notes: [{mido, onset, dur, empha}, ...]
+## ============================================================================
+## 旋律模式乐谱生成：
+##   - 句号 / 换行（等价）→ 片段末音落主音（陈述收）
+##   - 叹号 → 末音高收（主音上方，力度重）
+##   - 问号 → 末两音 主音→高音 上挑
+##   - 省略号 → 缓落主音 + 末音拉长（淡出拖尾）
+## 整段恒在 0.5 ~ melody_duration 秒内：
+##   total = clamp(分句数 × 0.45, 0.5, melody_duration)；
+##   分句多则每个片段压缩（长段也只一小段）。
+## 悦耳性由 MELODY_TEMPLATES 保证；Seed → 选模板 / 整段移调 / 节奏抖动。
+static func _melody_from_sentences(config: VoiceConfig, text: String, sentences: Array) -> Array:
+	var rng := RandomNumberGenerator.new()
+	rng.seed = (config.random_seed ^ text.hash() ^ 0x51ED2701) & 0x7FFFFFFF
+	
+	var base := float(config.base_midi)
+	var bmin := base - 3.0
+	var bmax := base + float(config.pitch_range)
+	var scale: PackedInt32Array = config.scale
+	var n_deg := scale.size()
+	if n_deg == 0:
+		return []
+	
+	var target_dur := clampf(float(config.melody_duration), 0.5, 2.0)
+	var variation := clampf(float(config.melody_variation), 0.0, 1.0)
+	
+	# 只收集"有几个分句 + 每句什么语调"，字数不再参与。
+	# 停顿 >= 0.4 是正句（句号/问/叹/省略），否则是换行/逗号产生的小句。
+	var parts: Array = []
+	for s in sentences:
+		var sylls: Array = s["syllables"]
+		if sylls.is_empty():
+			continue
+		parts.append({
+			"type": s["type"],
+			"big": float(s["pause"]) >= 0.4,
+		})
+	var n_parts := parts.size()
+	if n_parts == 0:
+		return []
+	
+	# 总时长：分句数 × 0.45 基准，钳在 0.5 ~ target_dur（长段封顶 = 一小段）
+	var total := clampf(float(n_parts) * 0.45, 0.5, target_dur)
+	var per := total / float(n_parts)
+	
+	var notes: Array = []
+	var cursor := 0.05
+	for part in parts:
+		var s_type: String = part["type"]
+		var big: bool = part["big"]
+		# 呼吸：正句 90ms，小句（换行/逗号）50ms
+		var breath := 0.09 if big else 0.05
+		var avail := maxf(per - breath, 0.12)
+		
+		# 模板骨架：Seed 抽动机 + 整段移调（变奏度高才移调；移调是整段一致，不破坏骨架）
+		var tmpl: Array = MELODY_TEMPLATES[rng.randi_range(0, MELODY_TEMPLATES.size() - 1)]
+		var offset := rng.randi_range(-1, 1) if variation >= 0.35 else 0
+		var templ: Array = []
+		for v in tmpl:
+			templ.append(clampi(int(v) + offset, 0, n_deg - 1))
+		var tl := templ.size()
+		
+		# 语调终止式：句尾 1~2 音由句型决定（唯一保留的"标点 -> 声调"）
+		match s_type:
+			"stm":
+				if tl >= 2:
+					templ[tl - 2] = clampi(templ[tl - 2] - 1, 0, n_deg - 1)
+				templ[tl - 1] = 0
+			"que":
+				if tl >= 2:
+					templ[tl - 2] = 0
+				templ[tl - 1] = maxi(n_deg - 1, 0)
+			"exc":
+				if tl >= 2:
+					templ[tl - 2] = clampi(templ[tl - 2] + 1, 0, n_deg - 1)
+				templ[tl - 1] = maxi(n_deg - 1, 0)
+			"ell":
+				if tl >= 2:
+					templ[tl - 2] = clampi(templ[tl - 2] - 1, 0, n_deg - 1)
+				templ[tl - 1] = 0
+		
+		# 语调节奏：前段共享 head_frac 时长，末音占余量（ell 最慢 = 淡出拖尾，que 略慢 = 悬停）
+		var head_frac := 0.62
+		match s_type:
+			"ell": head_frac = 0.48
+			"que": head_frac = 0.55
+			"exc": head_frac = 0.58
+		var head_total := avail * head_frac
+		var head_each := head_total / float(maxi(tl - 1, 1))
+		
+		for h in tl:
+			var on := cursor
+			var d := 0.0
+			if h == tl - 1:
+				d = avail - head_total          # 末音（含语调的拖尾/悬停余量）
+			else:
+				d = head_each * (1.0 + (rng.randf() - 0.5) * 0.16 * variation)
+			var mi := base + float(scale[templ[h]]) + (rng.randf() - 0.5) * 0.4
+			if mi > bmax:
+				mi = bmax - 0.3
+			elif mi < bmin:
+				mi = bmin + 0.3
+			mi = _snap(config, mi)
+			notes.append({
+				"mido": mi,
+				"onset": on,
+				"dur": d,
+				"empha": h == 0,
+			})
+			cursor += d
+		cursor += breath
+	
+	return notes
+
+
+## ============================================================================
+## 公共解析层
+## ============================================================================
+## 文本规范化入口：统一换行 + 剥 BBCode。render / speak 已在入口调用，
+## 调用方直接传 RichTextLabel 原文 / 多行文本即可。
+static func _clean_text(text: String) -> String:
+	var t := text.replace("\r\n", "\n").replace("\r", "\n")
+	t = _strip_bbcode(t)
+	return t.strip_edges()
+
+
 ## BBCode 剥离：RichTextLabel 风格标签去掉，处理 [[ / ]] 转义与 [img]...[/img] 内容吞掉
 static func _strip_bbcode(text: String) -> String:
 	var out := ""
@@ -248,14 +402,6 @@ static func _strip_bbcode(text: String) -> String:
 		i += 1
 		out += ch
 	return out
-
-
-## 文本规范化入口：统一换行 + 剥 BBCode。render / speak 已在入口调用，
-## 调用方直接传 RichTextLabel 原文 / 多行文本即可。
-static func _clean_text(text: String) -> String:
-	var t := text.replace("\r\n", "\n").replace("\r", "\n")
-	t = _strip_bbcode(t)
-	return t.strip_edges()
 
 
 ## 文本切句 -> [{type, syllables, pause}]
@@ -458,33 +604,39 @@ static func _snap(config: VoiceConfig, midi: float) -> float:
 	return best
 
 
+## ============================================================================
+## 合成引擎：乐谱 -> 16bit PCM（每乐器独立质感参数组）
+## ============================================================================
 ## 乐谱 -> 16bit PCM
 static func _synth(config: VoiceConfig, notes: Array, tlen: float) -> PackedByteArray:
 	var n := int(round(tlen * MIX_RATE))
 	var out := PackedByteArray()
 	out.resize(n * 2)
 	
-	var glide := float(config.glide)
 	var vibrato_rate := float(config.vibrato_hz)
 	var vibrato_amt := float(config.vibrato_amt)
+	
+	# 每乐器独立音色参数：attack（起音）/ rel_mul（释音倍率）/ decay（中段衰减）
+	# / noise（气声）/ detune（失谐）/ det_mix（失谐混合）/ lp（低通）
+	var p := _instrument_params(int(config.instrument))
+	var attack := float(p["attack"])
+	var rel_mul := float(p["rel_mul"])
+	var decay := float(p["decay"])
+	var noise_amt := float(p["noise"])
+	var detune_semi := float(p["detune"])
+	var det_mix := float(p["det_mix"])
+	var lp_coef := float(p["lp"])
+	
+	# MELODY：音符之间靠休止分开，长滑音会糊掉旋律（收短）；
+	# 断奏也不应压缩旋律音符（staccato 只作用于 SPEECH 的音节颗粒）。
+	var glide := float(config.glide)
 	var staccato := clampf(float(config.staccato), 0.0, 1.0)
-	
-	var lp_coef := 1.0
-	match int(config.instrument):
-		VoiceConfig.Instrument.WOODWIND: lp_coef = 0.35
-		VoiceConfig.Instrument.BRASS: lp_coef = 0.5
-		VoiceConfig.Instrument.PULSE: lp_coef = 0.7
-		VoiceConfig.Instrument.PULSE25: lp_coef = 0.75
-		VoiceConfig.Instrument.SAW: lp_coef = 0.55
-		VoiceConfig.Instrument.ORGAN: lp_coef = 0.85
-		VoiceConfig.Instrument.FLUTE: lp_coef = 1.0
-		VoiceConfig.Instrument.STRINGS: lp_coef = 0.45
-		VoiceConfig.Instrument.OBOE: lp_coef = 0.6
-		VoiceConfig.Instrument.BELL: lp_coef = 0.9
-		VoiceConfig.Instrument.BASS_SAW: lp_coef = 0.3
-		_: lp_coef = 1.0
-	
+	if int(config.render_mode) == int(VoiceConfig.RenderMode.MELODY):
+		glide = minf(glide, 0.02)
+		staccato = 1.0
+		
 	var phase := 0.0
+	var phase2 := 0.0
 	var lp := 0.0
 	var cur_freq := 440.0
 	var cur_note := -1
@@ -508,7 +660,15 @@ static func _synth(config: VoiceConfig, notes: Array, tlen: float) -> PackedByte
 			cur_freq = lerpf(cur_freq, target, 0.04)
 		
 		var fr := cur_freq * (1.0 + vibrato_amt * sin(TAU * vibrato_rate * t))
+		# 主振荡器 + 失谐第二振荡器（群感 / 泛音漂浮）+ 气声噪声
 		var s := _tone(config.instrument, phase)
+		var fr2 := fr * pow(2.0, detune_semi / 12.0)
+		if det_mix > 0.0:
+			var s_det := _tone(config.instrument, phase2)
+			s = lerpf(s, s_det, det_mix)
+		phase2 += fr2 / MIX_RATE
+		if noise_amt > 0.0:
+			s += _hash_noise(t * 1450.0) * noise_amt
 		phase += fr / MIX_RATE
 		
 		if lp_coef < 1.0:
@@ -523,11 +683,13 @@ static func _synth(config: VoiceConfig, notes: Array, tlen: float) -> PackedByte
 			var note: Dictionary = notes[idx]
 			var on := float(note["onset"])
 			var nd := float(note["dur"])
-			env = clampf((t - on) / 0.012, 0.0, 1.0)
-			var rel := maxf(nd * staccato, 0.03)
+			env = clampf((t - on) / attack, 0.0, 1.0)
+			var rel := maxf(nd * rel_mul * staccato, 0.03)
 			var remain := on + nd - t
 			if remain >= 0.0:
 				env *= clampf(remain / rel, 0.0, 1.0)
+				if decay > 0.0:
+					env *= exp(-decay * maxf(t - on - attack * 0.5, 0.0))
 			else:
 				env = 0.0
 			gain_v = 1.12 if bool(note["empha"]) else 0.9
@@ -553,6 +715,10 @@ static func _active_note(notes: Array, t: float) -> int:
 		if t >= float(n["onset"]) and t < float(n["onset"]) + float(n["dur"]):
 			return i
 	return -1
+
+
+static func _midi_to_freq(m: float) -> float:
+	return 440.0 * pow(2.0, (m - 69.0) / 12.0)
 
 
 ## 音色（乐器模拟）
@@ -592,5 +758,43 @@ static func _tone(instrument: VoiceConfig.Instrument, phase: float) -> float:
 			return sin(TAU * phase)
 
 
-static func _midi_to_freq(m: float) -> float:
-	return 440.0 * pow(2.0, (m - 69.0) / 12.0)
+## 每乐器音色参数表：
+## attack（起音秒）· rel_mul（释音倍率）· decay（中段指数衰减 1/s，0=无）
+## noise（气声噪声幅度）· detune（失谐半音）· det_mix（失谐混合比例 0~1）· lp（低通系数）
+##
+## 原版所有乐器共享同一包络 + 单一低通，「听感差异 = 亮度不同」；
+## 参数化后各乐器起弓 / 吹气 / 衰减特性不同，乐器本身可分辨——波形层承诺，不靠额外参数堆砌。
+static func _instrument_params(instrument: int) -> Dictionary:
+	match instrument:
+		VoiceConfig.Instrument.SOFT_SINE:
+			return {"attack": 0.012, "rel_mul": 1.0, "decay": 0.0, "noise": 0.0, "detune": 0.0, "det_mix": 0.0, "lp": 1.0}
+		VoiceConfig.Instrument.WOODWIND:
+			return {"attack": 0.03, "rel_mul": 0.45, "decay": 1.2, "noise": 0.05, "detune": 0.02, "det_mix": 0.3, "lp": 0.35}
+		VoiceConfig.Instrument.BRASS:
+			return {"attack": 0.08, "rel_mul": 0.6, "decay": 0.8, "noise": 0.02, "detune": 0.03, "det_mix": 0.35, "lp": 0.5}
+		VoiceConfig.Instrument.PULSE:
+			return {"attack": 0.004, "rel_mul": 0.5, "decay": 0.0, "noise": 0.0, "detune": 0.0, "det_mix": 0.0, "lp": 0.7}
+		VoiceConfig.Instrument.PULSE25:
+			return {"attack": 0.004, "rel_mul": 0.5, "decay": 0.0, "noise": 0.0, "detune": 0.0, "det_mix": 0.0, "lp": 0.75}
+		VoiceConfig.Instrument.SAW:
+			return {"attack": 0.006, "rel_mul": 0.5, "decay": 0.0, "noise": 0.0, "detune": 0.02, "det_mix": 0.25, "lp": 0.55}
+		VoiceConfig.Instrument.ORGAN:
+			return {"attack": 0.018, "rel_mul": 0.9, "decay": 0.0, "noise": 0.0, "detune": 0.012, "det_mix": 0.2, "lp": 0.85}
+		VoiceConfig.Instrument.FLUTE:
+			return {"attack": 0.02, "rel_mul": 0.45, "decay": 1.5, "noise": 0.08, "detune": 0.015, "det_mix": 0.3, "lp": 1.0}
+		VoiceConfig.Instrument.STRINGS:
+			return {"attack": 0.12, "rel_mul": 0.8, "decay": 0.6, "noise": 0.02, "detune": 0.05, "det_mix": 0.5, "lp": 0.45}
+		VoiceConfig.Instrument.OBOE:
+			return {"attack": 0.06, "rel_mul": 0.5, "decay": 1.0, "noise": 0.015, "detune": 0.02, "det_mix": 0.3, "lp": 0.6}
+		VoiceConfig.Instrument.BELL:
+			return {"attack": 0.002, "rel_mul": 1.2, "decay": 3.5, "noise": 0.0, "detune": 0.04, "det_mix": 0.3, "lp": 0.9}
+		VoiceConfig.Instrument.BASS_SAW:
+			return {"attack": 0.02, "rel_mul": 0.6, "decay": 0.0, "noise": 0.01, "detune": 0.03, "det_mix": 0.35, "lp": 0.3}
+		_:
+			return {"attack": 0.012, "rel_mul": 1.0, "decay": 0.0, "noise": 0.0, "detune": 0.0, "det_mix": 0.0, "lp": 1.0}
+
+
+## 确定性伪噪声（气声）：只依赖 t，保证同文本同旋律（缓存仍可命中）
+static func _hash_noise(t: float) -> float:
+	var x := sin(t * 127.1 + 311.7) * 43758.5453
+	return fmod(x, 1.0) * 2.0 - 1.0

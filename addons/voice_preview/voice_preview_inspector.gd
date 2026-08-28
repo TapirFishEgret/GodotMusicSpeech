@@ -13,7 +13,7 @@ func _can_handle(object: Object) -> bool:
 	return object is VoiceConfig
 
 
-func _parse_end(object: Object) -> void:
+func _parse_begin(object: Object) -> void:
 	# 只有 _can_handle 返回 true 的对象才会走到这里
 	var panel := PreviewPanel.new()
 	panel.config = object

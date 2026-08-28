@@ -16,15 +16,15 @@ var config: Object
 
 
 func _init() -> void:
-	var sep := HSeparator.new()
-	add_child(sep)
-
 	var btn := Button.new()
 	btn.name = "_preview"
 	btn.text = "▶ 试听播放"
 	btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	btn.pressed.connect(_on_preview_pressed)
 	add_child(btn)
+	
+	var sep := HSeparator.new()
+	add_child(sep)
 
 
 func _on_preview_pressed() -> void:

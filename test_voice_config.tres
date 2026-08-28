@@ -4,7 +4,9 @@
 
 [resource]
 script = ExtResource("1_gdhca")
-instrument = 10
+instrument = 8
 scale = PackedInt32Array(0, 2, 4, 7, 9)
+render_mode = 1
+melody_duration = 2.0
 staccato = 0.03
 metadata/_custom_type_script = "uid://6siea8pa33sg"
